@@ -5,6 +5,9 @@ from typing import NamedTuple
 from mlflow.environment_variables import MLFLOW_AUTH_ADMIN_PASSWORD, MLFLOW_AUTH_CONFIG_PATH
 
 DEFAULT_AUTHORIZATION_FUNCTION = "mlflow.server.auth:authenticate_request_basic_auth"
+DEFAULT_PERMISSION_PROVIDER = (
+    "mlflow.server.auth.permission_provider:SqlAlchemyPermissionProvider"
+)
 
 
 class AuthConfig(NamedTuple):
@@ -13,6 +16,7 @@ class AuthConfig(NamedTuple):
     admin_username: str
     admin_password: str
     authorization_function: str
+    permission_provider: str
     grant_default_workspace_access: bool
     workspace_cache_max_size: int
     workspace_cache_ttl_seconds: int
@@ -39,6 +43,9 @@ def read_auth_config() -> AuthConfig:
         or config["mlflow"].get("admin_password", ""),
         authorization_function=config["mlflow"].get(
             "authorization_function", DEFAULT_AUTHORIZATION_FUNCTION
+        ),
+        permission_provider=config["mlflow"].get(
+            "permission_provider", DEFAULT_PERMISSION_PROVIDER
         ),
         grant_default_workspace_access=config.getboolean(
             "mlflow", "grant_default_workspace_access", fallback=False
