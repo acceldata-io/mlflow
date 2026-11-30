@@ -265,6 +265,10 @@ from mlflow.protos.webhooks_pb2 import (
 from mlflow.server import app
 from mlflow.server.asgi_utils import get_routed_asgi_path
 from mlflow.server.auth.config import DEFAULT_AUTHORIZATION_FUNCTION, read_auth_config
+from mlflow.server.auth.permission_provider import (
+    AbstractPermissionProvider,
+    load_permission_provider,
+)
 from mlflow.server.auth.entities import GetUserPermissionResult, User
 from mlflow.server.auth.logo import MLFLOW_LOGO
 from mlflow.server.auth.permissions import (
@@ -430,6 +434,33 @@ _logger = logging.getLogger(__name__)
 
 auth_config = read_auth_config()
 store = SqlAlchemyStore()
+permission_provider: AbstractPermissionProvider = load_permission_provider(
+    auth_config.permission_provider
+)
+
+
+def _using_external_permission_provider() -> bool:
+    """True when authorization is delegated to an external system (e.g. Ranger)."""
+    return bool(getattr(permission_provider, "manages_roles_externally", False))
+
+def _skip_sql_grant_mutations() -> bool:
+    """External providers are the source of truth — do not write SQL grants."""
+    return _using_external_permission_provider()
+
+def _is_data_plane_admin(is_admin: bool) -> bool:
+    """SQL is_admin bypasses data-plane checks only for the built-in provider."""
+    return bool(is_admin) and not _using_external_permission_provider()
+
+
+def _client_ip_from_request() -> str | None:
+    try:
+        forwarded = request.headers.get("X-Forwarded-For")
+        if forwarded:
+            return forwarded.split(",")[0].strip()
+        return request.remote_addr
+    except Exception:
+        return None
+
 
 # Cache for resource_id -> workspace_name mapping. The relationship between a resource
 # (experiment, registered model) and its workspace is immutable.
@@ -674,6 +705,14 @@ def _can_create_in_workspace(username: str) -> bool:
     if workspace_name is None:
         return False
 
+    if _using_external_permission_provider():
+        return permission_provider.can_create_in_workspace(
+            username,
+            workspace_name,
+            action="create",
+            client_ip=_client_ip_from_request(),
+        )
+
     user = store.get_user(username)
     perm = store.get_role_permission_for_resource(user.id, "workspace", "*", workspace_name)
     if perm is not None and perm.can_use:
@@ -765,7 +804,6 @@ def _role_permission_for(
     """
 
     def _role_perm() -> Permission | None:
-        user = store.get_user(username)
         if MLFLOW_ENABLE_WORKSPACES.get():
             workspace_name = _get_resource_workspace(
                 workspace_lookup_id, workspace_fetcher, workspace_label
@@ -781,6 +819,15 @@ def _role_permission_for(
             # honors the grant even when the tracking store has no data for the resource — e.g.
             # an --artifacts-only server that shares the auth DB but has no experiment data.
             workspace_name = DEFAULT_WORKSPACE_NAME
+        if _using_external_permission_provider():
+            return permission_provider.get_permission(
+                username,
+                resource_type,
+                resource_key,
+                workspace_name,
+                client_ip=_client_ip_from_request(),
+            )
+        user = store.get_user(username)
         perm = store.get_role_permission_for_resource(
             user.id, resource_type, resource_key, workspace_name
         )
@@ -826,6 +873,14 @@ def _role_permission_for_known_workspace(
             if MLFLOW_ENABLE_WORKSPACES.get():
                 return NO_PERMISSIONS
             resolved_workspace = DEFAULT_WORKSPACE_NAME
+        if _using_external_permission_provider():
+            return permission_provider.get_permission(
+                username,
+                resource_type,
+                resource_key,
+                resolved_workspace,
+                client_ip=_client_ip_from_request(),
+            )
         user = store.get_user(username)
         perm = store.get_role_permission_for_resource(
             user.id, resource_type, resource_key, resolved_workspace
@@ -894,6 +949,15 @@ def _get_permission_from_experiment_id_artifact_proxy() -> Permission:
 
     if MLFLOW_ENABLE_WORKSPACES.get():
         if workspace_name := workspace_context.get_request_workspace():
+            if _using_external_permission_provider():
+                perm = permission_provider.get_permission(
+                    username,
+                    "workspace",
+                    "*",
+                    workspace_name,
+                    client_ip=_client_ip_from_request(),
+                )
+                return perm if perm is not None else NO_PERMISSIONS
             user = store.get_user(username)
             perm = store.get_role_permission_for_resource(user.id, "workspace", "*", workspace_name)
             if perm is not None:
@@ -1416,7 +1480,14 @@ def validate_can_read_online_scoring_configs():
 
 
 def sender_is_admin():
-    """Validate if the sender is admin"""
+    """Validate if the sender is admin.
+
+    When an external permission provider manages roles (e.g. Ranger), the SQL
+    ``is_admin`` flag does not bypass data-plane authorization — every user is
+    subject to external policy, including DENY rules.
+    """
+    if _using_external_permission_provider():
+        return False
     username = authenticate_request().username
     return store.get_user(username).is_admin
 
@@ -1494,6 +1565,8 @@ def _get_role_workspace_from_request() -> str | None:
 
 
 def validate_can_manage_roles():
+    if _using_external_permission_provider():
+        return False
     username = authenticate_request().username
     user = store.get_user(username)
     if user.is_admin:
@@ -1686,6 +1759,8 @@ def validate_can_manage_resource() -> bool:
     Gates on the same per-resource MANAGE check the legacy ``validate_can_manage_*``
     validators used.
     """
+    if _using_external_permission_provider():
+        return False
     resource_type = _get_request_param("resource_type")
     resource_id = _get_request_param("resource_id")
     requester = authenticate_request().username
@@ -1780,6 +1855,15 @@ def _role_based_read_predicate(username: str, resource_type: str) -> Callable[[s
     )
     if workspace_name is None:
         return lambda _resource_id: False
+
+    if _using_external_permission_provider():
+        return permission_provider.make_read_predicate(
+            username,
+            resource_type,
+            workspace_name,
+            action=f"filter:{resource_type}",
+            client_ip=_client_ip_from_request(),
+        )
 
     user = store.get_user(username)
     readable: set[str] = set()
@@ -2024,6 +2108,13 @@ def _validate_can_use_model_definitions_for_create(model_configs: list[dict[str,
         if workspace_name is None:
             return False
         username = authenticate_request().username
+        if _using_external_permission_provider():
+            return permission_provider.can_create_in_workspace(
+                username,
+                workspace_name,
+                action="create:gateway_endpoint",
+                client_ip=_client_ip_from_request(),
+            )
         user = store.get_user(username)
         workspace_perm = store.get_role_permission_for_resource(
             user.id, "workspace", "*", workspace_name
@@ -3549,6 +3640,8 @@ def _before_request():
 
 
 def set_can_manage_experiment_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     response_message = CreateExperiment.Response()
     parse_dict(resp.json, response_message)
     experiment_id = response_message.experiment_id
@@ -3557,6 +3650,8 @@ def set_can_manage_experiment_permission(resp: Response):
 
 
 def set_can_manage_registered_model_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     # ``CreateRegisteredModel`` is shared with prompt creation; the response
     # carries the persisted ``mlflow.prompt.is_prompt`` tag, so we can classify
     # the entity authoritatively here and grant MANAGE in the matching
@@ -3585,6 +3680,8 @@ def delete_can_manage_registered_model_permission(resp: Response):
     now. Names are unique within the registry, so exactly one of the two
     sweeps applies and the other is a no-op.
     """
+    if _skip_sql_grant_mutations():
+        return
     # ``silent=True`` returns ``None`` on missing / unparsable bodies; the
     # ``or {}`` guard prevents a ``TypeError`` from leaking out as a 500.
     data = request.get_json(force=True, silent=True) or {}
@@ -3750,11 +3847,19 @@ def filter_list_workspaces(resp: Response) -> None:
 
     allowed: set[str] = set()
     if username is not None:
-        allowed = set(store.list_accessible_workspace_names(username))
-        if auth_config.grant_default_workspace_access:
-            default_workspace, _ = get_default_workspace_optional(_get_workspace_store())
-            if default_workspace:
-                allowed.add(default_workspace.name)
+        candidates = [ws.name for ws in response_message.workspaces]
+        if _using_external_permission_provider():
+            allowed = permission_provider.filter_accessible_workspaces(
+                username,
+                candidates,
+                client_ip=_client_ip_from_request(),
+            )
+        else:
+            allowed = set(store.list_accessible_workspace_names(username))
+            if auth_config.grant_default_workspace_access:
+                default_workspace, _ = get_default_workspace_optional(_get_workspace_store())
+                if default_workspace:
+                    allowed.add(default_workspace.name)
 
     filtered = [ws for ws in response_message.workspaces if ws.name in allowed]
     response_message.ClearField("workspaces")
@@ -3812,6 +3917,8 @@ def _seed_default_workspace_roles(resp: Response) -> None:
     therefore a convenience for the admin to hand out to other users, not
     something the creator needs assigned to themselves.
     """
+    if _skip_sql_grant_mutations():
+        return
     if not MLFLOW_RBAC_SEED_DEFAULT_ROLES.get():
         return
 
@@ -3860,6 +3967,8 @@ def _seed_default_workspace_roles(resp: Response) -> None:
 
 
 def _cleanup_workspace_permissions(resp: Response) -> None:
+    if _skip_sql_grant_mutations():
+        return
     # This handler runs only on successful DELETE responses. Cleanup failures are logged
     # instead of raised because the workspace deletion has already succeeded at this point.
     workspace_name = request.view_args.get("workspace_name") if request.view_args else None
@@ -4086,6 +4195,8 @@ def rename_registered_model_permission(resp: Response):
     ``(prompt, old_name, ...)`` grants. Names are unique within the registry,
     so exactly one of the two renames applies and the other is a no-op.
     """
+    if _skip_sql_grant_mutations():
+        return
     # ``silent=True`` returns ``None`` on missing / unparsable bodies; ``or
     # {}`` plus the explicit value checks below prevent ``None`` from
     # propagating to ``resource_pattern`` and silently rewriting rows.
@@ -4102,6 +4213,8 @@ def rename_registered_model_permission(resp: Response):
 
 
 def set_can_manage_scorer_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     response_message = RegisterScorer.Response()
     parse_dict(resp.json, response_message)
     experiment_id = response_message.experiment_id
@@ -4123,6 +4236,8 @@ def delete_scorer_permissions_cascade(resp: Response):
 
 
 def set_can_manage_gateway_secret_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     response_message = CreateGatewaySecret.Response()
     parse_dict(resp.json, response_message)
     secret_id = response_message.secret.secret_id
@@ -4137,6 +4252,8 @@ def delete_gateway_secret_permissions_cascade(resp: Response):
 
 
 def set_can_manage_gateway_endpoint_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     response_message = CreateGatewayEndpoint.Response()
     parse_dict(resp.json, response_message)
     endpoint_id = response_message.endpoint.endpoint_id
@@ -4151,6 +4268,8 @@ def delete_gateway_endpoint_permissions_cascade(resp: Response):
 
 
 def set_can_manage_gateway_model_definition_permission(resp: Response):
+    if _skip_sql_grant_mutations():
+        return
     response_message = CreateGatewayModelDefinition.Response()
     parse_dict(resp.json, response_message)
     model_definition_id = response_message.model_definition.model_definition_id
@@ -4848,7 +4967,7 @@ class GraphQLAuthorizationMiddleware:
                 return None
             username = authorization.username
 
-            if store.get_user(username).is_admin:
+            if not _using_external_permission_provider() and store.get_user(username).is_admin:
                 return next(root, info, **args)
         except Exception:
             _logger.warning("GraphQL authorization failed: auth system error", exc_info=True)
@@ -5226,6 +5345,8 @@ def _get_mcp_server_validator(
 
 
 def _mcp_server_after_create(username: str, request: StarletteRequest) -> None:
+    if _skip_sql_grant_mutations():
+        return
     user = store.get_user(username)
     if user.is_admin:
         return
@@ -5269,6 +5390,8 @@ def _mcp_server_after_create(username: str, request: StarletteRequest) -> None:
 
 
 def _mcp_server_after_delete(username: str, request: StarletteRequest) -> None:
+    if _skip_sql_grant_mutations():
+        return
     suffix = _mcp_server_suffix(get_routed_asgi_path(request))
     parts = suffix.split("/") if suffix else []
     if len(parts) == 2:
@@ -5488,6 +5611,15 @@ def _get_proxy_artifact_permission(
 
     if MLFLOW_ENABLE_WORKSPACES.get():
         if workspace_name := workspace_context.get_request_workspace():
+            if _using_external_permission_provider():
+                perm = permission_provider.get_permission(
+                    username,
+                    "workspace",
+                    "*",
+                    workspace_name,
+                    client_ip=_client_ip_from_request(),
+                )
+                return perm if perm is not None else NO_PERMISSIONS
             user = store.get_user(username)
             perm = store.get_role_permission_for_resource(user.id, "workspace", "*", workspace_name)
             if perm is not None:
@@ -5774,7 +5906,8 @@ def add_fastapi_permission_middleware(app: FastAPI) -> None:
         # mirror that here so delete cleanup (``_mcp_server_after_delete``) cannot
         # be bypassed — otherwise recreating the same server name would restore
         # previously authorized users' grants (CWE-862).
-        if not user.is_admin:
+        # External providers (Ranger) never skip validators via SQL is_admin.
+        if not _is_data_plane_admin(user.is_admin):
             try:
                 if not await validator(user.username, request):
                     return PlainTextResponse(
@@ -5807,7 +5940,8 @@ def add_fastapi_permission_middleware(app: FastAPI) -> None:
                 workspace_context.clear_server_request_workspace()
 
         # Response filters are RBAC-based; admins retain unfiltered full access.
-        if not user.is_admin:
+        # External providers always filter so DENY policies apply to every user.
+        if not _is_data_plane_admin(user.is_admin):
             response_filter = _find_fastapi_response_filter(request, request.method)
             if response_filter is not None and response.status_code < 400:
                 body = bytearray()
@@ -5900,6 +6034,15 @@ def create_app(app: Flask = app):
         auth_config.database_uri,
         read_db_uri=auth_config.read_database_uri,
     )
+    # Always initialize the permission provider (SQL or external) from the raw ini so
+    # providers can read vendor-specific keys (e.g. ranger.admin.urls).
+    import configparser as _configparser
+    from mlflow.server.auth.config import _get_auth_config_path as _auth_cfg_path
+
+    _raw_auth_cfg = _configparser.ConfigParser()
+    _raw_auth_cfg.read(_auth_cfg_path())
+    permission_provider.initialize(_raw_auth_cfg)
+
     create_admin_user(auth_config.admin_username, auth_config.admin_password)
     _warn_if_default_admin_password(auth_config.admin_password)
 
