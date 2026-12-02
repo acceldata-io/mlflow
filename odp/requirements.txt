@@ -1,0 +1,14 @@
+# Extra runtime packages installed alongside local MLflow[auth] source build
+
+# Database & Artifact Store drivers
+PyMySQL
+psycopg2-binary
+boto3
+
+# Enterprise authentication & Ranger provider dependencies (Kerberos/SPNEGO, LDAP, Knox JWT)
+gssapi
+python-ldap
+PyJWT
+
+# Environment packing
+venv-pack
