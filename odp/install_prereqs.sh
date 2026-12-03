@@ -6,6 +6,14 @@ set -euo pipefail
 
 NODE_MIN_MAJOR=24
 NODE_MIN_MINOR=14
+NODE_TMP_DIR=""
+
+cleanup() {
+    if [ -n "${NODE_TMP_DIR:-}" ] && [ -d "${NODE_TMP_DIR}" ]; then
+        rm -rf "${NODE_TMP_DIR}"
+    fi
+}
+trap cleanup EXIT
 
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
@@ -128,13 +136,12 @@ install_node24() {
         *)       die "Unsupported CPU architecture for Node.js binary install: ${arch}" ;;
     esac
 
-    local tmp_dir shasums_line node_tarball expected_sha actual_sha
-    tmp_dir="$(mktemp -d)"
-    trap 'rm -rf "${tmp_dir}"' RETURN
+    local shasums_line node_tarball expected_sha actual_sha
+    NODE_TMP_DIR="$(mktemp -d)"
 
     log "Fetching latest Node.js v${NODE_MIN_MAJOR}.x metadata for linux-${node_arch}..."
     shasums_line="$(curl -fsSL "https://nodejs.org/dist/latest-v${NODE_MIN_MAJOR}.x/SHASUMS256.txt" \
-        | grep "linux-${node_arch}\.tar\.xz$" | head -1)"
+        | awk "/linux-${node_arch}\\.tar\\.xz$/ {print; exit}")"
     if [ -z "${shasums_line}" ]; then
         die "Could not find linux-${node_arch}.tar.xz in Node.js v${NODE_MIN_MAJOR}.x SHASUMS256.txt"
     fi
@@ -143,15 +150,17 @@ install_node24() {
     node_tarball="$(echo "${shasums_line}" | awk '{print $2}')"
 
     log "Downloading ${node_tarball}..."
-    curl -fsSL "https://nodejs.org/dist/latest-v${NODE_MIN_MAJOR}.x/${node_tarball}" -o "${tmp_dir}/${node_tarball}"
+    curl -fsSL "https://nodejs.org/dist/latest-v${NODE_MIN_MAJOR}.x/${node_tarball}" -o "${NODE_TMP_DIR}/${node_tarball}"
 
-    actual_sha="$(sha256sum "${tmp_dir}/${node_tarball}" | awk '{print $1}')"
+    actual_sha="$(sha256sum "${NODE_TMP_DIR}/${node_tarball}" | awk '{print $1}')"
     if [ "${actual_sha}" != "${expected_sha}" ]; then
         die "SHA-256 mismatch for ${node_tarball}: expected ${expected_sha}, got ${actual_sha}"
     fi
 
     log "Extracting ${node_tarball} to /usr/local..."
-    ${SUDO} tar -xJf "${tmp_dir}/${node_tarball}" -C /usr/local --strip-components=1
+    ${SUDO} tar -xJf "${NODE_TMP_DIR}/${node_tarball}" -C /usr/local --strip-components=1
+    rm -rf "${NODE_TMP_DIR}"
+    NODE_TMP_DIR=""
     export PATH="/usr/local/bin:${PATH}"
     hash -r
     log "Node.js installed: $(node --version)"

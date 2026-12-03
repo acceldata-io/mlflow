@@ -31,9 +31,9 @@ select_python() {
     if [ -f /etc/os-release ]; then
         local os_id os_major
         # shellcheck disable=SC1091
-        os_id="$(. /etc/os-release && printf '%s' "${ID}")"
+        os_id="$(. /etc/os-release && printf '%s' "${ID:-}")"
         # shellcheck disable=SC1091
-        os_major="$(. /etc/os-release && printf '%s' "${VERSION_ID%%.*}")"
+        os_major="$(. /etc/os-release && ver_id="${VERSION_ID:-}" && printf '%s' "${ver_id%%.*}")"
         case "${os_id}" in
             rhel|centos|rocky|almalinux|ol|oraclelinux)
                 if [ "${os_major}" = "10" ] && [ "${py}" != "python3.12" ]; then
@@ -167,8 +167,10 @@ export CXXFLAGS="-std=gnu99"
 
 rm -rf "${VENV_DIR}"
 "${PY}" -m venv "${VENV_DIR}"
+set +u
 # shellcheck disable=SC1091
 source "${VENV_DIR}/bin/activate"
+set -u
 
 echo "Upgrading pip, setuptools (<82), and wheel..."
 pip install --upgrade pip "setuptools<82" wheel
@@ -236,8 +238,11 @@ cat "${BUILD_INFO_FILE}"
 # Step 6: Pack Environment Tarball
 echo ""
 echo "[Step 6/6] Packing Virtualenv into ${TARBALL_NAME}"
-venv-pack -o "${SCRIPT_DIR}/${TARBALL_NAME}"
+rm -f "${SCRIPT_DIR}/${TARBALL_NAME}"
+venv-pack -f -o "${SCRIPT_DIR}/${TARBALL_NAME}"
+set +u
 deactivate
+set -u
 
 if [ ! -f "${SCRIPT_DIR}/${TARBALL_NAME}" ]; then
     echo "ERROR: Failed to create ${SCRIPT_DIR}/${TARBALL_NAME}"
