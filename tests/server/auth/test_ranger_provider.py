@@ -246,3 +246,54 @@ def test_ha_failover_to_second_url():
         assert client.check_access({"user": "alice", "accessType": "read", "items": []}) == {
             "results": []
         }
+
+
+def test_ssl_ca_cert_loaded_into_ssl_context(tmp_path):
+    ca_file = tmp_path / "ranger-ca.pem"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\ndummy\n-----END CERTIFICATE-----\n")
+
+    fake_ctx = mock.MagicMock()
+    with mock.patch("ssl.create_default_context", return_value=fake_ctx) as create_ctx:
+        provider = RangerPermissionProvider()
+        provider.initialize(_config(**{"ranger.admin.ssl.ca.cert": str(ca_file)}))
+
+    create_ctx.assert_called_once_with()
+    fake_ctx.load_verify_locations.assert_called_once_with(cafile=str(ca_file))
+
+    captured = {}
+
+    class Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"results": []}'
+
+    def fake_urlopen(req, timeout=None, context=None):
+        captured["context"] = context
+        return Resp()
+
+    with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        provider._client.check_access({"user": "alice", "accessType": "read", "items": []})
+
+    assert captured["context"] is fake_ctx
+
+
+def test_ssl_insecure_overrides_ca_cert():
+    import ssl
+
+    client = RangerAdminClient(
+        ["https://ranger.example.com:6182"],
+        "cl1_mlflow",
+        auth_type="basic",
+        username="u",
+        password="p",
+        insecure=True,
+        ca_cert="/nonexistent/ignored-when-insecure.pem",
+    )
+    assert client._ssl_context is not None
+    assert client._ssl_context.verify_mode == ssl.CERT_NONE
+

@@ -14,13 +14,15 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import socket
+import ssl
 import threading
 import time
 import urllib.error
 import urllib.request
 from configparser import ConfigParser
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from cachetools import TTLCache
 from flask import Request, request
@@ -90,6 +92,7 @@ class RangerAdminClient:
         connect_timeout: float = 5.0,
         read_timeout: float = 15.0,
         insecure: bool = False,
+        ca_cert: str = "",
     ):
         if not urls:
             raise ValueError("ranger.admin.urls must list at least one Ranger Admin URL")
@@ -103,15 +106,46 @@ class RangerAdminClient:
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._insecure = insecure
+        self._ca_cert = (ca_cert or "").strip()
+        self._ssl_context = self._build_ssl_context()
         self._url_index = 0
         self._lock = threading.Lock()
+
+    def _build_ssl_context(self) -> ssl.SSLContext | None:
+        if self._insecure:
+            return ssl._create_unverified_context()  # noqa: S323 - operator opt-in
+        if self._ca_cert:
+            ctx = ssl.create_default_context()
+            ctx.load_verify_locations(cafile=self._ca_cert)
+            return ctx
+        if any(u.lower().startswith("https:") for u in self._urls):
+            return ssl.create_default_context()
+        return None
 
     def check_access(self, body: dict[str, Any]) -> dict[str, Any]:
         path = f"/service/plugins/access/check/{quote(self._service_name, safe='')}"
         return self._request_json("POST", path, body)
 
-    def policy_version(self) -> dict[str, Any]:
+    def policy_version(
+        self,
+        *,
+        plugin_id: str | None = None,
+        cluster_name: str | None = None,
+        last_known_version: int | None = None,
+        last_activation_time: int | None = None,
+    ) -> dict[str, Any]:
         path = f"/service/plugins/access/policy-version/{quote(self._service_name, safe='')}"
+        params = {
+            "pluginId": plugin_id,
+            "clusterName": cluster_name,
+            "lastKnownVersion": str(last_known_version) if last_known_version is not None else None,
+            "lastActivationTime": (
+                str(last_activation_time) if last_activation_time is not None else None
+            ),
+        }
+        clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
+        if clean_params:
+            path = f"{path}?{urlencode(clean_params)}"
         return self._request_json("GET", path, None)
 
     def _request_json(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
@@ -142,11 +176,7 @@ class RangerAdminClient:
         headers.update(self._auth_headers())
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        context = None
-        if url.startswith("https:") and self._insecure:
-            import ssl
-
-            context = ssl._create_unverified_context()  # noqa: S323 - operator opt-in
+        context = self._ssl_context if url.lower().startswith("https:") else None
 
         try:
             with urllib.request.urlopen(
@@ -216,10 +246,17 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         self._decision_lock = threading.Lock()
         self._policy_version: int | None = None
         self._user_store_version: int | None = None
+        self._last_activation_time_ms: int = 0
         self._version_checked_at = 0.0
         self._version_ttl_seconds = 5.0
         self._stale_on_error = True
         self._batch_size = 500
+        self._plugin_id: str = ""
+        self._cluster_name: str = ""
+        self._agent_hostname: str = ""
+        self._audit_enabled: bool = True
+        self._heartbeat_interval_seconds: float = 0.0
+        self._heartbeat_thread: threading.Thread | None = None
         self._name_cache: TTLCache = TTLCache(maxsize=4096, ttl=300)
         self._name_lock = threading.Lock()
 
@@ -244,7 +281,15 @@ class RangerPermissionProvider(AbstractPermissionProvider):
             connect_timeout=float(_cfg_get(section, "ranger.admin.connect.timeout", "5")),
             read_timeout=float(_cfg_get(section, "ranger.admin.read.timeout", "15")),
             insecure=_cfg_getbool(section, "ranger.admin.ssl.insecure", False),
+            ca_cert=_cfg_get(section, "ranger.admin.ssl.ca.cert", ""),
         )
+        self._agent_hostname = _cfg_get(section, "ranger.agent.hostname", "") or socket.getfqdn()
+        self._plugin_id = (
+            _cfg_get(section, "ranger.plugin.id", "")
+            or f"mlflow@{self._agent_hostname}-{service_name}"
+        )
+        self._cluster_name = _cfg_get(section, "ranger.cluster.name", "")
+        self._audit_enabled = _cfg_getbool(section, "ranger.audit.enabled", True)
         cache_ttl = _cfg_getint(section, "ranger.cache.ttl.seconds", 30)
         cache_size = _cfg_getint(section, "ranger.cache.max.size", 10000)
         self._decision_cache = TTLCache(maxsize=cache_size, ttl=cache_ttl) if cache_ttl > 0 else None
@@ -253,11 +298,30 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         )
         self._stale_on_error = _cfg_getbool(section, "ranger.cache.stale.on.error", True)
         self._batch_size = max(1, _cfg_getint(section, "ranger.batch.size", 500))
+        self._heartbeat_interval_seconds = float(
+            _cfg_get(section, "ranger.heartbeat.interval.seconds", "30")
+        )
+        if _cfg_getbool(section, "ranger.register.on.startup", False):
+            self._heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                name="ranger-mlflow-heartbeat",
+                daemon=True,
+            )
+            self._heartbeat_thread.start()
         _logger.info(
-            "Initialized RangerPermissionProvider service=%s urls=%s",
+            "Initialized RangerPermissionProvider service=%s plugin_id=%s cluster=%s audit=%s urls=%s",
             service_name,
+            self._plugin_id,
+            self._cluster_name,
+            self._audit_enabled,
             urls,
         )
+
+    def _heartbeat_loop(self) -> None:
+        self._refresh_policy_version(force=True)
+        while self._heartbeat_interval_seconds > 0:
+            time.sleep(self._heartbeat_interval_seconds)
+            self._refresh_policy_version(force=True)
 
     def get_permission(
         self,
@@ -465,11 +529,12 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         client_ip: str | None,
         audit: bool,
     ) -> bool:
+        effective_audit = bool(audit and self._audit_enabled)
         cache_key = self._decision_key(username, access_type, resource)
         self._refresh_policy_version()
         # Cache hits skip the Ranger round-trip. Audited checks always call Ranger so
         # Access Audit records are emitted server-side even when the decision is known.
-        if not audit:
+        if not effective_audit:
             with self._decision_lock:
                 if self._decision_cache is not None and cache_key in self._decision_cache:
                     return bool(self._decision_cache[cache_key])
@@ -480,7 +545,7 @@ class RangerPermissionProvider(AbstractPermissionProvider):
             items=[{"id": "0", "resource": resource}],
             action=action,
             client_ip=client_ip,
-            audit=audit,
+            audit=effective_audit,
         )
         return bool(results.get("0", False))
 
@@ -495,12 +560,16 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         audit: bool,
     ) -> dict[str, bool]:
         assert self._client is not None
+        effective_audit = bool(audit and self._audit_enabled)
         body = {
             "user": username,
             "accessType": access_type,
             "action": action,
             "clientIPAddress": client_ip,
-            "audit": audit,
+            "pluginId": self._plugin_id or None,
+            "clusterName": self._cluster_name or None,
+            "agentHostname": self._agent_hostname or None,
+            "audit": effective_audit,
             "items": items,
         }
         # Drop nulls so Ranger's NON_NULL JSON shape stays clean.
@@ -564,13 +633,18 @@ class RangerPermissionProvider(AbstractPermissionProvider):
             resource_items,
         )
 
-    def _refresh_policy_version(self) -> None:
+    def _refresh_policy_version(self, *, force: bool = False) -> None:
         assert self._client is not None
         now = time.monotonic()
-        if now - self._version_checked_at < self._version_ttl_seconds:
+        if not force and now - self._version_checked_at < self._version_ttl_seconds:
             return
         try:
-            payload = self._client.policy_version()
+            payload = self._client.policy_version(
+                plugin_id=self._plugin_id or None,
+                cluster_name=self._cluster_name or None,
+                last_known_version=self._policy_version if self._policy_version is not None else -1,
+                last_activation_time=self._last_activation_time_ms or None,
+            )
             self._remember_versions(payload)
             self._version_checked_at = now
         except Exception as exc:  # noqa: BLE001
@@ -583,6 +657,7 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         changed = False
         if policy_version is not None and policy_version != self._policy_version:
             self._policy_version = policy_version
+            self._last_activation_time_ms = int(time.time() * 1000)
             changed = True
         if user_store_version is not None and user_store_version != self._user_store_version:
             self._user_store_version = user_store_version
