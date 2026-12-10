@@ -297,3 +297,85 @@ def test_ssl_insecure_overrides_ca_cert():
     assert client._ssl_context is not None
     assert client._ssl_context.verify_mode == ssl.CERT_NONE
 
+
+def test_can_create_in_workspace_evaluates_default_workspace_when_workspaces_disabled(
+    provider, monkeypatch
+):
+    from mlflow.environment_variables import MLFLOW_ENABLE_WORKSPACES
+
+    monkeypatch.delenv(MLFLOW_ENABLE_WORKSPACES.name, raising=False)
+
+    captured_bodies = []
+
+    def fake_check(body):
+        captured_bodies.append(body)
+        return {
+            "policyVersion": 1,
+            "userStoreVersion": 1,
+            "results": [{"id": "0", "allowed": False, "policyId": 9, "audited": True}],
+        }
+
+    with mock.patch.object(provider._client, "check_access", side_effect=fake_check), mock.patch.object(
+        provider._client, "policy_version", return_value={"policyVersion": 1, "userStoreVersion": 1}
+    ):
+        assert provider.can_create_in_workspace("alice", "") is False
+
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["user"] == "alice"
+    assert captured_bodies[0]["accessType"] == "use"
+    assert captured_bodies[0]["audit"] is True
+    assert captured_bodies[0]["items"] == [{"id": "0", "resource": {"workspace": "default"}}]
+
+
+def test_validate_can_create_blocked_by_ranger_deny_when_workspaces_disabled(
+    provider, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from mlflow.environment_variables import MLFLOW_ENABLE_WORKSPACES
+    from mlflow.server import auth as auth_module
+
+    monkeypatch.delenv(MLFLOW_ENABLE_WORKSPACES.name, raising=False)
+    monkeypatch.setattr(auth_module, "permission_provider", provider)
+    monkeypatch.setattr(
+        auth_module, "authenticate_request", lambda: SimpleNamespace(username="alice")
+    )
+
+    captured_bodies = []
+
+    def deny_check(body):
+        captured_bodies.append(body)
+        return {
+            "policyVersion": 1,
+            "userStoreVersion": 1,
+            "results": [{"id": "0", "allowed": False, "policyId": 10, "audited": True}],
+        }
+
+    with mock.patch.object(provider._client, "check_access", side_effect=deny_check), mock.patch.object(
+        provider._client, "policy_version", return_value={"policyVersion": 1, "userStoreVersion": 1}
+    ):
+        assert auth_module.validate_can_create_experiment() is False
+        assert auth_module.validate_can_create_registered_model() is False
+        assert auth_module.validate_can_create_mcp_server("alice") is False
+
+    assert len(captured_bodies) == 3
+    for body in captured_bodies:
+        assert body["accessType"] == "use"
+        assert body["items"] == [{"id": "0", "resource": {"workspace": "default"}}]
+
+    provider._decision_cache.clear()
+    with mock.patch.object(
+        provider._client,
+        "check_access",
+        return_value={
+            "policyVersion": 2,
+            "userStoreVersion": 1,
+            "results": [{"id": "0", "allowed": True, "policyId": 11, "audited": True}],
+        },
+    ), mock.patch.object(
+        provider._client, "policy_version", return_value={"policyVersion": 2, "userStoreVersion": 1}
+    ):
+        assert auth_module.validate_can_create_experiment() is True
+        assert auth_module.validate_can_create_registered_model() is True
+
+

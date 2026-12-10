@@ -698,20 +698,27 @@ def _can_create_in_workspace(username: str) -> bool:
     the request workspace is the default workspace, an ungranted user inherits
     ``default_permission`` and can create iff that permission carries ``can_use``.
     """
-    if not MLFLOW_ENABLE_WORKSPACES.get():
-        return True
-
-    workspace_name = workspace_context.get_request_workspace()
-    if workspace_name is None:
-        return False
-
     if _using_external_permission_provider():
+        workspace_name = (
+            workspace_context.get_request_workspace()
+            if MLFLOW_ENABLE_WORKSPACES.get()
+            else DEFAULT_WORKSPACE_NAME
+        )
+        if workspace_name is None:
+            return False
         return permission_provider.can_create_in_workspace(
             username,
             workspace_name,
             action="create",
             client_ip=_client_ip_from_request(),
         )
+
+    if not MLFLOW_ENABLE_WORKSPACES.get():
+        return True
+
+    workspace_name = workspace_context.get_request_workspace()
+    if workspace_name is None:
+        return False
 
     user = store.get_user(username)
     perm = store.get_role_permission_for_resource(user.id, "workspace", "*", workspace_name)
@@ -2102,19 +2109,27 @@ def _validate_can_use_model_definitions_for_create(model_configs: list[dict[str,
     are provided, otherwise validates USE permission on referenced model definitions.
     """
     if not model_configs or not any(config.get("model_definition_id") for config in model_configs):
-        if not MLFLOW_ENABLE_WORKSPACES.get():
-            return True
-        workspace_name = workspace_context.get_request_workspace()
-        if workspace_name is None:
-            return False
-        username = authenticate_request().username
         if _using_external_permission_provider():
+            workspace_name = (
+                workspace_context.get_request_workspace()
+                if MLFLOW_ENABLE_WORKSPACES.get()
+                else DEFAULT_WORKSPACE_NAME
+            )
+            if workspace_name is None:
+                return False
+            username = authenticate_request().username
             return permission_provider.can_create_in_workspace(
                 username,
                 workspace_name,
                 action="create:gateway_endpoint",
                 client_ip=_client_ip_from_request(),
             )
+        if not MLFLOW_ENABLE_WORKSPACES.get():
+            return True
+        workspace_name = workspace_context.get_request_workspace()
+        if workspace_name is None:
+            return False
+        username = authenticate_request().username
         user = store.get_user(username)
         workspace_perm = store.get_role_permission_for_resource(
             user.id, "workspace", "*", workspace_name

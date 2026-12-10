@@ -373,10 +373,6 @@ class RangerPermissionProvider(AbstractPermissionProvider):
         action: str | None = None,
         client_ip: str | None = None,
     ) -> bool:
-        from mlflow.environment_variables import MLFLOW_ENABLE_WORKSPACES
-
-        if not MLFLOW_ENABLE_WORKSPACES.get():
-            return True
         workspace = workspace or DEFAULT_WORKSPACE_NAME
         resource = {"workspace": workspace}
         if resource_type and resource_name:
