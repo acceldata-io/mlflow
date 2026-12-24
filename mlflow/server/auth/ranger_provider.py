@@ -29,7 +29,12 @@ from flask import Request, request
 from werkzeug.datastructures import Authorization
 
 from mlflow.exceptions import MlflowException
-from mlflow.protos.databricks_pb2 import BAD_REQUEST, INVALID_PARAMETER_VALUE, UNAUTHORIZED
+from mlflow.protos.databricks_pb2 import (
+    BAD_REQUEST,
+    INVALID_PARAMETER_VALUE,
+    PERMISSION_DENIED,
+    UNAUTHENTICATED,
+)
 from mlflow.server.auth.permission_provider import AbstractPermissionProvider
 from mlflow.server.auth.permissions import (
     EDIT,
@@ -190,7 +195,13 @@ class RangerAdminClient:
             detail = exc.read().decode("utf-8", errors="replace")
             raise MlflowException(
                 f"Ranger Admin HTTP {exc.code} for {url}: {detail}",
-                error_code=UNAUTHORIZED if exc.code in (401, 403) else INVALID_PARAMETER_VALUE,
+                error_code=(
+                    UNAUTHENTICATED
+                    if exc.code == 401
+                    else PERMISSION_DENIED
+                    if exc.code == 403
+                    else INVALID_PARAMETER_VALUE
+                ),
             ) from exc
 
     def _auth_headers(self) -> dict[str, str]:
@@ -231,7 +242,7 @@ class RangerAdminClient:
         if token is None:
             raise MlflowException(
                 "Failed to obtain SPNEGO token for Ranger Admin",
-                error_code=UNAUTHORIZED,
+                error_code=UNAUTHENTICATED,
             )
         encoded = base64.b64encode(bytes(token)).decode("ascii")
         return {"Authorization": f"Negotiate {encoded}"}
