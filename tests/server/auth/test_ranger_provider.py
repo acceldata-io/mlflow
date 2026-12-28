@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
 from configparser import ConfigParser
 from unittest import mock
 
 import pytest
 
+from mlflow.exceptions import MlflowException
 from mlflow.server.auth.permissions import EDIT, MANAGE, NO_PERMISSIONS, READ, USE
 from mlflow.server.auth.ranger_provider import RangerAdminClient, RangerPermissionProvider
 
@@ -92,7 +95,8 @@ def test_make_read_predicate_and_filter_workspaces(provider):
     def fake_check(body):
         results = []
         for item in body["items"]:
-            allowed = item["id"] in {"finance", "exp-1"}
+            resource = item["resource"]
+            allowed = resource.get("experiment", resource["workspace"]) in {"finance", "exp-1"}
             results.append({"id": item["id"], "allowed": allowed})
         return {"policyVersion": 3, "results": results}
 
@@ -246,6 +250,27 @@ def test_ha_failover_to_second_url():
         assert client.check_access({"user": "alice", "accessType": "read", "items": []}) == {
             "results": []
         }
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (401, "UNAUTHENTICATED"),
+        (403, "PERMISSION_DENIED"),
+        (404, "INVALID_PARAMETER_VALUE"),
+        (500, "INVALID_PARAMETER_VALUE"),
+    ],
+)
+def test_http_error_status_maps_to_error_code(status, expected):
+    url = "https://ranger.example.com:6182"
+    client = RangerAdminClient([url], "cl1_mlflow", username="u", password="p")
+    error = urllib.error.HTTPError(url, status, "error", hdrs=None, fp=io.BytesIO(b"detail"))
+    with (
+        mock.patch("urllib.request.urlopen", side_effect=error),
+        pytest.raises(MlflowException, match=f"HTTP {status}") as exc_info,
+    ):
+        client.check_access({"user": "alice", "accessType": "read", "items": []})
+    assert exc_info.value.error_code == expected
 
 
 def test_ssl_ca_cert_loaded_into_ssl_context(tmp_path):

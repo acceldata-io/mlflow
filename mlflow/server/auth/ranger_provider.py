@@ -34,6 +34,7 @@ from mlflow.protos.databricks_pb2 import (
     INVALID_PARAMETER_VALUE,
     PERMISSION_DENIED,
     UNAUTHENTICATED,
+    ErrorCode,
 )
 from mlflow.server.auth.permission_provider import AbstractPermissionProvider
 from mlflow.server.auth.permissions import (
@@ -169,10 +170,15 @@ class RangerAdminClient:
             except Exception as exc:  # noqa: BLE001 - failover across HA URLs
                 last_error = exc
                 _logger.warning("Ranger Admin request failed for %s: %s", url, exc)
+        error_code = (
+            ErrorCode.Value(last_error.error_code)
+            if isinstance(last_error, MlflowException)
+            else INVALID_PARAMETER_VALUE
+        )
         raise MlflowException(
             f"All Ranger Admin URLs failed for {path}: {last_error}",
-            error_code=INVALID_PARAMETER_VALUE,
-        )
+            error_code=error_code,
+        ) from last_error
 
     def _do_request(self, method: str, url: str, data: bytes | None) -> dict[str, Any]:
         headers = {"Accept": "application/json"}
